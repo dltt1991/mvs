@@ -30,6 +30,7 @@ int main() {
   config.densifyMaxResolution = 2048;
   config.densifyIters = 2;
   config.texturePatchPackingHeuristic = 100;
+  config.textureMaxCandidateViews = 8;
 
   const auto optionValue = [](const mvs::PipelineStage& stage, const std::string& option) {
     const auto it = std::find(stage.args.begin(), stage.args.end(), option);
@@ -117,6 +118,7 @@ int main() {
   assert(plan.stages[8].argsContains("scene_mesh.ply"));
   assert(plan.stages[8].argsContains("scene_texture.ply"));
   assert(plan.stages[8].argsContains("--patch-packing-heuristic"));
+  assert(optionValue(plan.stages[8], "--max-candidate-views") == "8");
   assert(plan.stages[8].argsContains("100"));
   assert(optionValue(plan.stages[8], "--global-seam-leveling") == "0");
   assert(optionValue(plan.stages[8], "--local-seam-leveling") == "0");

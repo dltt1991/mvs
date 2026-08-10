@@ -94,6 +94,10 @@ if [[ -n "${MVS_TEXTURE_PATCH_PACKING_HEURISTIC:-}" ]]; then
   ARGS+=(--texture-patch-packing-heuristic "$MVS_TEXTURE_PATCH_PACKING_HEURISTIC")
 fi
 
+if [[ -n "${MVS_TEXTURE_MAX_CANDIDATE_VIEWS:-}" ]]; then
+  ARGS+=(--texture-max-candidate-views "$MVS_TEXTURE_MAX_CANDIDATE_VIEWS")
+fi
+
 if [[ -n "${MVS_TEXTURE_GLOBAL_SEAM_LEVELING:-}" ]]; then
   ARGS+=(--texture-global-seam-leveling "$MVS_TEXTURE_GLOBAL_SEAM_LEVELING")
 fi

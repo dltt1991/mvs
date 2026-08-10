@@ -336,8 +336,15 @@ scripts/compare_undistort_backends.py \
    TextureMesh 7.4x 并行度 = 12 线程已满配额，提到 32/48 应进一步压缩 TextureMesh 耗时（CPU bound 阶段）
 
 ### 中期（算法级）
-1. **TextureMesh 使用 GPU 加速的 packing 算法**（需改 OpenMVS 源码）
+1. ~~**TextureMesh 使用 GPU 加速的 packing 算法**~~ —— 已实测否决：packing 在未截断候选视图时只占
+   TextureMesh 的 2%（5.2s / 3m39s），真正的热点是视图选择推断（LBP，占 73%）。已改为截断每面候选
+   视图数（默认 10），TextureMesh 从 3m39s 降到 2m28s（1.48x），详见
+   [texture-candidate-views.md](texture-candidate-views.md)。
+   注意 patch 数激增时 packing 会反过来成为瓶颈（O(patch²) 合并循环），这也是不采用更激进截断的原因。
 2. **Mapper 启用 GPU BA**（需 ≥50 张图数据集）
+3. ~~**并行化 TextureMesh 的 `FaceOutlierDetection`**~~ —— 已完成：该阶段原为串行，实测占 TextureMesh 9%
+   （13.5s / 2m28.9s）。加 OpenMP 后 13.49s → 1.05s（12.8x，12 线程近线性），无参数、无质量代价，
+   详见 [texture-candidate-views.md](texture-candidate-views.md)。
 
 ### 长期（架构级）
 1. **流式管线重构**：让各阶段能增量输入/输出
@@ -352,6 +359,8 @@ scripts/compare_undistort_backends.py \
 - **快速配置（速度优先）：** [config/reconstruction-fast.json](../config/reconstruction-fast.json)
 - **OpenCV 去畸变后端：** [src/cpp/pipeline/OpenCvUndistorter.cpp](../src/cpp/pipeline/OpenCvUndistorter.cpp)
 - **后端对照脚本：** [scripts/compare_undistort_backends.py](../scripts/compare_undistort_backends.py)
+- **TextureMesh 候选视图截断（LBP 优化）：** [docs/texture-candidate-views.md](texture-candidate-views.md)
+- **候选视图截断对照脚本：** [scripts/ab_texture_truncation.sh](../scripts/ab_texture_truncation.sh)
 - **旧 baseline 产物（旧路径 + 默认质量, 713.9s）：** `outputs/baseline-12t-20260806-111619/`
 - **后端对照 — COLMAP（736.8s）：** `outputs/be-colmap/`
 - **后端对照 — OpenCV（672.1s）：** `outputs/be-opencv/`
@@ -367,7 +376,11 @@ scripts/compare_undistort_backends.py \
 A: OpenMVS 每个工具进程只初始化一块卡，且管线各阶段严格串行。要让单次重建用多卡，需要改 OpenMVS 源码把深度图估计分片到多卡。
 
 **Q: 为什么 TextureMesh 这么慢但 GPU 利用率低？**
-A: TextureMesh 主要是 CPU 算法（face-to-view assignment 和 bin packing），GPU 只用在纹理投影的小部分。当前 7.4x 并行度说明 12 线程已吃满配额，但机器有 64 核，提高 `max_threads` 应有收益。
+A: TextureMesh 主要是 CPU 算法，GPU 只用在纹理投影的小部分。细分实测（41 图环拍数据，341 万面）：
+**视图选择推断（LBP）占 73%**（160s / 221s），`ListCameraFaces` 等其余部分占 25%，bin packing 只占 2%。
+LBP 成本随每面候选视图数**平方**增长，而这份数据平均每面有 13.34 个候选视图——所以瓶颈是推断而非打包。
+截断到 10 个候选视图后 TextureMesh 从 3m39s 降到 2m28s（1.48x），详见 [texture-candidate-views.md](texture-candidate-views.md)。
+另外 12 线程下并行度 7.4x 已吃满配额但机器有 64 核，提高 `max_threads` 与该优化叠加。
 
 **Q: mapper 的 GPU BA 能加速多少？**
 A: 对 40 张图数据集无效（< 50 张阈值会回退 CPU）。即使能用，mapper 只占 ~6% 总耗时，不是瓶颈。

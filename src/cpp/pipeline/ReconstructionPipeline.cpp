@@ -536,6 +536,8 @@ PipelinePlan buildPipelinePlan(const Config& config, const CameraIntrinsics& cam
                                    texturePly.filename().string(),
                                    "--patch-packing-heuristic",
                                    std::to_string(config.texturePatchPackingHeuristic),
+                                   "--max-candidate-views",
+                                   std::to_string(config.textureMaxCandidateViews),
                                    "--global-seam-leveling",
                                    config.textureGlobalSeamLeveling ? "1" : "0",
                                    "--local-seam-leveling",

@@ -445,6 +445,7 @@ MVS_DENSIFY_ITERS=2 scripts/reconstruct.sh
 MVS_DENSIFY_NUMBER_VIEWS_FUSE=3 scripts/reconstruct.sh
 MVS_GENERATE_TEXTURE=0 scripts/reconstruct.sh
 MVS_TEXTURE_PATCH_PACKING_HEURISTIC=100 scripts/reconstruct.sh
+MVS_TEXTURE_MAX_CANDIDATE_VIEWS=0 scripts/reconstruct.sh
 ```
 
 `image_undistorter` 默认使用 `HARD_LINK` 生成 dense workspace，减少不必要的图片复制和磁盘 IO；如果输出目录和输入图片不在同一文件系统，或需要完全独立的输出目录，可以把 `UNDISTORT_COPY_POLICY` 设置为 `COPY`。`MVS_MAX_THREADS` 会传给 COLMAP/OpenMVS 的线程参数；不设置时沿用各工具默认线程策略。
@@ -456,6 +457,32 @@ MVS_TEXTURE_PATCH_PACKING_HEURISTIC=100 scripts/reconstruct.sh
 当前默认 matcher 仍使用 `exhaustive`。虽然这组图片有明显拍摄顺序，实测 `sequential_matcher` 默认 quadratic overlap 采样在 overlap 12 和 40 下都会明显减少可用位姿/稀疏点，最终质量风险较高。若图片有顺序但前后位姿变化较大，可以试 `MVS_MATCHER=sequential MVS_SEQUENTIAL_OVERLAP=40 MVS_SEQUENTIAL_QUADRATIC_OVERLAP=0`，它会关闭远邻稀疏采样，匹配更多顺序邻域 pair，但耗时接近 exhaustive。当前推荐的 Densify 默认值是 `MVS_DENSIFY_GEOMETRIC_ITERS=1`，在本数据集上把总耗时从约 21m34s 降到约 16m37s，dense point 数量下降约 3.1%。
 
 Texture 阶段默认使用 `MVS_TEXTURE_PATCH_PACKING_HEURISTIC=100`。在同一 `geom1` mesh 上单独 A/B，OpenMVS 默认值 3 的 TextureMesh wall time 为 `239.90s`，候选值 100 为 `187.11s`，输出顶点/面数和纹理文件数量一致。当前默认配置端到端复测为约 `19m00s`；由于 Densify 和 mesh 规模会随运行环境/重建结果波动，单阶段收益不一定等比例反映到总耗时。
+
+Texture 阶段还默认使用 `MVS_TEXTURE_MAX_CANDIDATE_VIEWS=10`，限制每个面参与 OpenMVS 视图选择推断（LBP）的候选视图数量，只保留质量最高的若干个。该推断的成本随每面候选视图数**平方**增长，在高重叠采集（环拍/转台）下会主导整个 TextureMesh 阶段：本项目 41 图数据集实测平均每面 `13.34` 个候选视图（最多 33），未截断时 LBP 跑满 101 轮 × 约 1.55s = `160s`，占 TextureMesh 总耗时的 73%。车载沿路径推进时每面通常只有 2–5 个候选，不会触发这个问题。
+
+在同一份 mesh（170 万顶点 / 341 万面）上单独 A/B，仅改该参数：
+
+| `--max-candidate-views` | 保留视图 | TextureMesh | 视图选择阶段 | atlas 阶段 | patch 数 | 接缝边 | 选中视图质量比 | 纹理图 |
+|------------------------:|---------:|------------:|-------------:|-----------:|---------:|-------:|---------------:|-------:|
+| `0`（OpenMVS 原始行为） | 13.34 | `3m39s` | `3m34s` | `5.2s` | 31,346 | 310,711 | 0.678 | 2 |
+| **`10`（默认）** | 9.75 | **`2m28s`** | `2m21s` | `7.0s` | 37,310 | **345,439** | 0.707 | **2** |
+| `8` | 7.97 | `2m16s` | `2m7s` | `9.1s` | 45,023 | 388,537 | **0.734** | 2 |
+
+> 上表耗时测于 `FaceOutlierDetection` 并行化之前。该并行化对每一行都是约 12s 的恒定减量（与本参数无关），所以行间比较不受影响；当前代码下三行分别约为 `3m27s` / `2m16s` / `2m4s`。
+
+「选中视图质量比」= 每个面实际选中视图的 quality ÷ 该面在未截断候选集里的最佳 quality。截断后该指标反而**上升**，说明并没有选到更差的视图——LBP 的平滑项本就会牺牲单面质量换 patch 紧凑（接缝罚分与 data cost 是 10:1），候选集变小后它更难做这种妥协，于是更贴近纯 data-cost 最优。代价全在 patch 碎片化：接缝边增加，patch 数上升。
+
+三个轴完全单调：候选视图越多 → 接缝越少、patch 越少，但单面视图质量越低。默认取 `10` 而非 `8`，是因为接缝相对基线只增加 11%（`8` 增加 25%），而当前 seam leveling 默认关闭、接缝没有后处理兜底；金属和加工面上一条可见的不连续线比"视图略微偏斜"更容易被注意到。代价是慢约 12s，**该差距接近重复运行噪声**（同配置实测波动约 9s），而结构指标稳定得多（同配置两次 patch 数差 0.04%）。若用于展示而非目检，`8` 更快且单面视图质量更高。
+
+调更小反而更慢：实测按质量比例自适应保留（平均降到约 3 个候选）虽然把视图选择阶段压到 `1m10s`，但 patch 数涨到 17.7 万（5.6×），atlas 阶段从 `5.2s` 飙到 `1m48s`（patch 合并是 O(patch²)），且需要 3 张而非 2 张纹理图，总耗时反升到 `234s`。设为 `0` 可回到 OpenMVS 原始行为做对照。
+
+用 `scripts/ab_texture_truncation.sh` 可以在已有的 `scene_dense.mvs` + `scene_mesh.ply` 上直接复现这组对照（不重跑上游阶段）：
+
+```bash
+docker-compose run --rm mvs bash /workspace/scripts/ab_texture_truncation.sh /workspace/outputs/<run-name> 0 8 10
+```
+
+统计行（候选视图数、选中视图质量比、接缝边数）在 `--verbosity 3` 及以上打印到 `logs/texture_mesh.log`。
 
 Densify 还支持 `MVS_DENSIFY_MAX_RESOLUTION`、`MVS_DENSIFY_RESOLUTION_LEVEL`、`MVS_DENSIFY_ITERS` 和 `MVS_DENSIFY_NUMBER_VIEWS_FUSE` 做质量受控 A/B。当前默认 `MVS_DENSIFY_MAX_RESOLUTION=2560` 保持 OpenMVS 基线质量；`2048` 实测很快但 dense/mesh 指标下降约三成，不作为默认。`MVS_DENSIFY_ITERS=2` 实测 Densify 快约 18%，但 TextureMesh 因 patch 数增大导致端到端变慢，因此默认仍保持 3。
 
@@ -474,6 +501,7 @@ python3 scripts/run_python_ui.py --densify-max-resolution 2048
 python3 scripts/run_python_ui.py --densify-resolution-level 2 --densify-iters 2
 python3 scripts/run_python_ui.py --generate-texture 0
 python3 scripts/run_python_ui.py --texture-patch-packing-heuristic 100
+python3 scripts/run_python_ui.py --texture-max-candidate-views 0
 ```
 
 运行报告：

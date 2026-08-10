@@ -28,12 +28,13 @@ int main() {
       "--densify-iters", "2",
       "--generate-texture", "0",
       "--texture-patch-packing-heuristic", "100",
+      "--texture-max-candidate-views", "6",
       "--texture-global-seam-leveling", "1",
       "--texture-local-seam-leveling", "1",
       "--use-opencv-undistort", "1",
       "--undistort-jpeg-quality", "95",
       "--feature-first-octave", "0"};
-  auto config = mvs::parseArgs(51, const_cast<char**>(argv));
+  auto config = mvs::parseArgs(53, const_cast<char**>(argv));
   assert(config.imagesDir == "data/images");
   assert(config.camerasJson == "data/cameras.json");
   assert(config.outputDir == "outputs/test-run");
@@ -54,6 +55,7 @@ int main() {
   assert(config.densifyIters == 2);
   assert(config.generateTexture == false);
   assert(config.texturePatchPackingHeuristic == 100);
+  assert(config.textureMaxCandidateViews == 6);
   assert(config.textureGlobalSeamLeveling == true);
   assert(config.textureLocalSeamLeveling == true);
   assert(config.useOpenCvUndistort == true);
@@ -92,6 +94,7 @@ int main() {
   assert(defaultConfig.densifyIters == 3);
   assert(defaultConfig.generateTexture == true);
   assert(defaultConfig.texturePatchPackingHeuristic == 3);
+  assert(defaultConfig.textureMaxCandidateViews == 10);
   assert(defaultConfig.textureGlobalSeamLeveling == false);
   assert(defaultConfig.textureLocalSeamLeveling == false);
 
@@ -130,6 +133,7 @@ int main() {
       "densify_iters": 2,
       "generate_texture": false,
       "texture_patch_packing_heuristic": 100,
+      "texture_max_candidate_views": 12,
       "texture_global_seam_leveling": true,
       "texture_local_seam_leveling": true,
       "use_opencv_undistort": false,
@@ -174,6 +178,7 @@ int main() {
   assert(fileConfig.densifyIters == 2);
   assert(fileConfig.generateTexture == true);
   assert(fileConfig.texturePatchPackingHeuristic == 50);
+  assert(fileConfig.textureMaxCandidateViews == 12);
   assert(fileConfig.textureGlobalSeamLeveling == false);
   assert(fileConfig.textureLocalSeamLeveling == false);
   assert(fileConfig.useOpenCvUndistort == false);

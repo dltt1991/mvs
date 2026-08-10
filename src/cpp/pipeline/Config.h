@@ -68,6 +68,10 @@ struct Config {
   int densifyIters = 3;
   bool generateTexture = true;
   int texturePatchPackingHeuristic = 3;
+  // 每个面参与视图选择推断的候选视图上限（0 = 全部）。
+  // 高重叠采集（环拍/转台）下候选视图可达 13+ 个，推断成本随候选数平方增长。
+  // 默认 10：相对不截断提速约 1.48x，接缝只增加 11%（8 会增加 25%）。
+  int textureMaxCandidateViews = 10;
   bool textureGlobalSeamLeveling = false;
   bool textureLocalSeamLeveling = false;
 

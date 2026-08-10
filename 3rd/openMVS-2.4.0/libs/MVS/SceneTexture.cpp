@@ -293,7 +293,7 @@ public:
 	void CreateVirtualFaces(const FaceDataViewArr& facesDatas, FaceDataViewArr& virtualFacesDatas, VirtualFaceIdxsArr& virtualFaces, unsigned minCommonCameras=2, float thMaxNormalDeviation=25.f) const;
 	IIndexArr SelectBestView(const FaceDataArr& faceDatas, FIndex fid, unsigned minCommonCameras, float ratioAngleToQuality) const;
 
-	bool FaceViewSelection(unsigned minCommonCameras, float fOutlierThreshold, float fRatioDataSmoothness, int nIgnoreMaskLabel, const IIndexArr& views);
+	bool FaceViewSelection(unsigned minCommonCameras, float fOutlierThreshold, float fRatioDataSmoothness, int nIgnoreMaskLabel, unsigned maxCandidateViews, const IIndexArr& views);
 	
 	void CreateSeamVertices();
 	void GlobalSeamLeveling();
@@ -605,10 +605,22 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
 
 	#if TEXOPT_FACEOUTLIER != TEXOPT_FACEOUTLIER_NA
 	if (fOutlierThreshold > 0) {
+		TD_TIMER_STARTD();
 		// try to detect outlier views for each face
-		// (views for which the face is occluded by a dynamic object in the scene, ex. pedestrians)
+		// (views for which the face is occluded by a dynamic object in the scene, ex. pedestrians);
+		// each face is independent - FaceOutlierDetection only touches the array passed to it -
+		// and the per-face cost varies a lot (faces with few views return immediately, while the
+		// rest run up to 10 covariance/inverse iterations), hence the dynamic schedule
+		#ifdef TEXOPT_USE_OPENMP
+		#pragma omp parallel for schedule(dynamic, 1024)
+		for (int_t idxFace=0; idxFace<(int_t)facesDatas.size(); ++idxFace)
+			FaceOutlierDetection(facesDatas[(FIndex)idxFace], fOutlierThreshold);
+		#else
 		for (FaceDataArr& faceDatas: facesDatas)
 			FaceOutlierDetection(faceDatas, fOutlierThreshold);
+		#endif
+		DEBUG_EXTRA("Face outlier detection completed: %u faces (%s)",
+			(unsigned)facesDatas.size(), TD_TIMER_GET_FMT().c_str());
 	}
 	#endif
 	return true;
@@ -985,7 +997,7 @@ bool MeshTexture::FaceOutlierDetection(FaceDataArr& faceDatas, float thOutlier) 
 }
 #endif
 
-bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThreshold, float fRatioDataSmoothness, int nIgnoreMaskLabel, const IIndexArr& views)
+bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThreshold, float fRatioDataSmoothness, int nIgnoreMaskLabel, unsigned maxCandidateViews, const IIndexArr& views)
 {
 	// extract array of triangles incident to each vertex
 	ListVertexFaces();
@@ -1196,7 +1208,20 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
 					}
 				}
 
-				// set data costs for all labels (except label 0 - undefined)
+				// set data costs for all labels (except label 0 - undefined);
+				// optionally restrict each face to its best maxCandidateViews views: this bounds the
+				// per-node label count and therefore the O(labels^2) cost of LBP message passing,
+				// which dominates when many views see the same face (dense turntable-style captures);
+				// the candidate sets themselves are left untouched (0 - consider all views)
+				const auto setDataCost = [&](const FaceData& faceData, FIndex idxFace) {
+					const Label label((Label)faceData.idxView+1);
+					const float normalizedQuality(faceData.quality>=normQuality ? 1.f : faceData.quality/normQuality);
+					const float dataCost((1.f-normalizedQuality)*MaxEnergy);
+					inference.SetDataCost(label, idxFace, dataCost);
+				};
+				// statistics used to report how aggressive the truncation was
+				size_t totalCandidates(0), keptCandidates(0), truncatedFaces(0), maxCandidates(0);
+				IIndexArr order; // reused across faces; indexes into the current faceDatas
 				FOREACH(f, facesDatas) {
 					const FaceDataArr& faceDatas = facesDatas[f];
 					if (faceDatas.empty()) {
@@ -1204,13 +1229,31 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
 						inference.SetDataCost(Label(0), f, MaxEnergy);
 						continue;
 					}
-					for (const FaceData& faceData: faceDatas) {
-						const Label label((Label)faceData.idxView+1);
-						const float normalizedQuality(faceData.quality>=normQuality ? 1.f : faceData.quality/normQuality);
-						const float dataCost((1.f-normalizedQuality)*MaxEnergy);
-						inference.SetDataCost(label, f, dataCost);
+					totalCandidates += faceDatas.size();
+					maxCandidates = MAXF(maxCandidates, (size_t)faceDatas.size());
+					if (maxCandidateViews == 0 || (size_t)faceDatas.size() <= (size_t)maxCandidateViews) {
+						keptCandidates += faceDatas.size();
+						for (const FaceData& faceData: faceDatas)
+							setDataCost(faceData, f);
+						continue;
 					}
+					// rank the candidates by quality and keep the best ones;
+					// partial_sort only orders the prefix we actually need
+					order.resize((IIndex)faceDatas.size());
+					std::iota(order.begin(), order.end(), IIndex(0));
+					std::partial_sort(order.begin(), order.begin()+maxCandidateViews, order.end(),
+						[&faceDatas](IIndex i, IIndex j) {
+							return faceDatas[i].quality > faceDatas[j].quality;
+						});
+					++truncatedFaces;
+					keptCandidates += maxCandidateViews;
+					for (unsigned i=0; i<maxCandidateViews; ++i)
+						setDataCost(faceDatas[order[i]], f);
 				}
+				DEBUG_EXTRA("Candidate views: %.2f mean (%u max) -> %.2f mean kept; %u/%u faces truncated to %u views",
+					facesDatas.size() ? (double)totalCandidates/facesDatas.size() : 0.0, (unsigned)maxCandidates,
+					facesDatas.size() ? (double)keptCandidates/facesDatas.size() : 0.0,
+					(unsigned)truncatedFaces, (unsigned)facesDatas.size(), maxCandidateViews);
 
 				// assign the optimal view (label) to each face
 				// (label 0 is reserved as undefined)
@@ -1223,6 +1266,38 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
 					ASSERT(label < images.size()+1);
 					if (label > 0)
 						labels[l] = label-1;
+				}
+
+				// report how good the selected views are relative to the best view available
+				// for each face (scored on the full, untruncated candidate set), so a drop in
+				// view quality can be told apart from a mere increase in seam count
+				{
+					double sumRatio(0);
+					size_t numScored(0), numBest(0), numUnlabeled(0);
+					FOREACH(f, facesDatas) {
+						const FaceDataArr& faceDatas = facesDatas[f];
+						if (faceDatas.empty())
+							continue;
+						const Label label(labels[f]);
+						if (label == NO_ID) {
+							++numUnlabeled;
+							continue;
+						}
+						float bestQuality(0), chosenQuality(-1);
+						for (const FaceData& faceData: faceDatas) {
+							bestQuality = MAXF(bestQuality, faceData.quality);
+							if (faceData.idxView == (IIndex)label)
+								chosenQuality = faceData.quality;
+						}
+						if (chosenQuality < 0 || bestQuality <= 0)
+							continue;
+						sumRatio += chosenQuality/bestQuality;
+						if (chosenQuality >= bestQuality)
+							++numBest;
+						++numScored;
+					}
+					DEBUG_EXTRA("Selected view quality: %.4f mean ratio to best available; %u/%u faces got their best view, %u labeled undefined",
+						numScored ? sumRatio/numScored : 0.0, (unsigned)numBest, (unsigned)numScored, (unsigned)numUnlabeled);
 				}
 				#endif
 			}
@@ -1242,6 +1317,8 @@ bool MeshTexture::FaceViewSelection(unsigned minCommonCameras, float fOutlierThr
 			}
 			for (const PairIdx *pEdge=seamEdges.Begin()+startLabelSeamEdges, *pEdgeEnd=seamEdges.End(); pEdge!=pEdgeEnd; ++pEdge)
 				boost::remove_edge(pEdge->i, pEdge->j, graph);
+			DEBUG_EXTRA("Label seam edges: %u new (%u total)",
+				(unsigned)(seamEdges.size()-startLabelSeamEdges), (unsigned)seamEdges.size());
 
 			// find connected components: texture patches
 			ASSERT((FIndex)boost::num_vertices(graph) == faces.size());
@@ -2209,14 +2286,14 @@ void MeshTexture::GenerateTexture(bool bGlobalSeamLeveling, bool bLocalSeamLevel
 //  - nIgnoreMaskLabel: label value to ignore in the image mask, stored in the MVS scene or next to each image with '.mask.png' extension (-1 - auto estimate mask for lens distortion, -2 - disabled)
 bool Scene::TextureMesh(unsigned nResolutionLevel, unsigned nMinResolution, unsigned minCommonCameras, float fOutlierThreshold, float fRatioDataSmoothness,
 	bool bGlobalSeamLeveling, bool bLocalSeamLeveling, unsigned nTextureSizeMultiple, unsigned nRectPackingHeuristic, Pixel8U colEmpty, float fSharpnessWeight,
-	int nIgnoreMaskLabel, int maxTextureSize, const IIndexArr& views)
+	int nIgnoreMaskLabel, int maxTextureSize, unsigned maxCandidateViews, const IIndexArr& views)
 {
 	MeshTexture texture(*this, nResolutionLevel, nMinResolution);
 
 	// assign the best view to each face
 	{
 		TD_TIMER_STARTD();
-		if (!texture.FaceViewSelection(minCommonCameras, fOutlierThreshold, fRatioDataSmoothness, nIgnoreMaskLabel, views))
+		if (!texture.FaceViewSelection(minCommonCameras, fOutlierThreshold, fRatioDataSmoothness, nIgnoreMaskLabel, maxCandidateViews, views))
 			return false;
 		DEBUG_EXTRA("Assigning the best view to each face completed: %u faces, %u patches (%s)", mesh.faces.size(), texture.texturePatches.size(), TD_TIMER_GET_FMT().c_str());
 	}

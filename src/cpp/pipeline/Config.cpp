@@ -232,6 +232,7 @@ void applyConfigFile(Config& config, const std::filesystem::path& path) {
   applyJsonInt(json, "densify_iters", config.densifyIters);
   applyJsonBool(json, "generate_texture", config.generateTexture);
   applyJsonInt(json, "texture_patch_packing_heuristic", config.texturePatchPackingHeuristic);
+  applyJsonInt(json, "texture_max_candidate_views", config.textureMaxCandidateViews);
   applyJsonBool(json, "texture_global_seam_leveling", config.textureGlobalSeamLeveling);
   applyJsonBool(json, "texture_local_seam_leveling", config.textureLocalSeamLeveling);
 }
@@ -379,6 +380,11 @@ Config parseArgs(int argc, char** argv) {
     config.texturePatchPackingHeuristic = parseNonNegativeInt(
         optionalOption(options, "--texture-patch-packing-heuristic", "3"),
         "--texture-patch-packing-heuristic");
+  }
+  if (hasOption(options, "--texture-max-candidate-views")) {
+    config.textureMaxCandidateViews = parseNonNegativeInt(
+        optionalOption(options, "--texture-max-candidate-views", "10"),
+        "--texture-max-candidate-views");
   }
   if (hasOption(options, "--texture-global-seam-leveling")) {
     config.textureGlobalSeamLeveling = parseBool(

@@ -161,6 +161,20 @@
   // CLI override: --texture-patch-packing-heuristic
   "texture_patch_packing_heuristic": 100,
 
+  // 每个面参与 OpenMVS 视图选择推断的候选视图上限。
+  // 推断成本随每面候选视图数平方增长；本项目 41 图环拍数据实测平均 13.34 个候选视图（最多 33），
+  // 该阶段占 TextureMesh 73% 耗时。同一 mesh 上实测（341 万面）：
+  //   0  = 3m39s，31346 patches，310711 接缝边，视图质量比 0.678（OpenMVS 原始行为）
+  //   10 = 2m28s，37310 patches，345439 接缝边（+11%），视图质量比 0.707  <- 默认
+  //   8  = 2m16s，45023 patches，388537 接缝边（+25%），视图质量比 0.734
+  // 三者都输出 2 张 8192x8192 纹理图。默认取 10：接缝增量只有 8 的一半，代价是慢约 12s
+  // （该差距接近重复运行噪声，同配置实测波动约 9s）。当前 seam leveling 默认关闭，
+  // 接缝没有后处理兜底，因此偏向保守值。
+  // Candidates: 10 = 默认（接缝优先）；8 = 更快、单面视图质量更高，适合展示用途；
+  //   0 = 不截断；更小值（3-4）会让 patch 碎片化激增，反而拖慢 atlas 打包阶段并需要 3 张纹理图。
+  // CLI override: --texture-max-candidate-views
+  "texture_max_candidate_views": 10,
+
   // OpenMVS global seam leveling balances colors across texture patch boundaries.
   // Default off here because it produced saturated RGB/CMY artifacts on the marker-board dataset.
   // CLI override: --texture-global-seam-leveling
