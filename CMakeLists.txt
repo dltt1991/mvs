@@ -17,8 +17,11 @@ find_package(Python3 COMPONENTS Interpreter)
 # fallback paths (OIIO) are used instead.
 option(CUDA_ENABLED "Enable CUDA support for GPU-accelerated image processing" ON)
 if(CUDA_ENABLED)
-  enable_language(CUDA)
-  find_package(CUDAToolkit REQUIRED)
+  find_package(CUDAToolkit QUIET)
+  if(NOT CUDAToolkit_FOUND)
+    message(STATUS "Disabling CUDA support (CUDAToolkit not found)")
+    set(CUDA_ENABLED OFF CACHE BOOL "Enable CUDA support for GPU-accelerated image processing" FORCE)
+  endif()
 endif()
 
 # OpenCvUndistorter 依赖：COLMAP 库（读 sparse model + 去畸变几何）+ OpenCV（重采样）
