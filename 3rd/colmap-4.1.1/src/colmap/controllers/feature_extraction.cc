@@ -97,6 +97,63 @@ struct ImageData {
   FeatureDescriptors descriptors;
 };
 
+// Asynchronous image loading thread to overlap I/O with GPU resize.
+// Multiple instances can run in parallel, protected by mutex on image_reader_.
+class ImageLoaderThread : public Thread {
+ public:
+  ImageLoaderThread(ImageReader* image_reader,
+                    std::mutex* reader_mutex,
+                    JobQueue<ImageData>* output_queue)
+      : image_reader_(image_reader),
+        reader_mutex_(reader_mutex),
+        output_queue_(output_queue) {}
+
+ private:
+  void Run() override {
+    while (true) {
+      if (IsStopped()) {
+        break;
+      }
+
+      ImageData image_data;
+      image_data.bitmap = std::make_unique<Bitmap>();
+      Bitmap mask;
+
+      // Lock to safely access ImageReader state
+      {
+        std::lock_guard<std::mutex> lock(*reader_mutex_);
+        if (image_reader_->NextIndex() >= image_reader_->NumImages()) {
+          break;
+        }
+        image_data.status = image_reader_->Next(&image_data.rig,
+                                                &image_data.camera,
+                                                &image_data.image,
+                                                &image_data.pose_prior,
+                                                image_data.bitmap.get(),
+                                                &mask);
+      }
+
+      if (!mask.IsEmpty()) {
+        image_data.mask = std::make_unique<Bitmap>(std::move(mask));
+      }
+
+      if (image_data.status != ImageReader::Status::SUCCESS) {
+        // Release the memory, since it is not used afterwards.
+        *image_data.bitmap = Bitmap();
+        if (image_data.mask) {
+          *image_data.mask = Bitmap();
+        }
+      }
+
+      output_queue_->Push(std::move(image_data));
+    }
+  }
+
+  ImageReader* image_reader_;
+  std::mutex* reader_mutex_;
+  JobQueue<ImageData>* output_queue_;
+};
+
 class ImageResizerThread : public Thread {
  public:
   ImageResizerThread(int max_image_size,
@@ -388,14 +445,24 @@ class FeatureExtractorController : public Thread {
     // avoid excess in memory usage since images and features take lots of
     // memory.
     constexpr int kQueueSize = 1;
+    constexpr int kLoaderQueueSize = 3;  // Allow more buffering for async loading
+    loader_queue_ = std::make_unique<JobQueue<ImageData>>(kLoaderQueueSize);
     resizer_queue_ = std::make_unique<JobQueue<ImageData>>(kQueueSize);
     extractor_queue_ = std::make_unique<JobQueue<ImageData>>(kQueueSize);
     writer_queue_ = std::make_unique<JobQueue<ImageData>>(kQueueSize);
 
+    // Create multiple asynchronous image loader threads for parallel JPEG decoding
+    // Use fewer loaders than resizers to balance I/O vs GPU workload
+    const int num_loaders = std::min(4, std::max(1, num_threads / 2));
+    for (int i = 0; i < num_loaders; ++i) {
+      loaders_.emplace_back(std::make_unique<ImageLoaderThread>(
+          &image_reader_, &reader_mutex_, loader_queue_.get()));
+    }
+
     const int max_image_size = extraction_options_.EffMaxImageSize();
     for (int i = 0; i < num_threads; ++i) {
       resizers_.emplace_back(std::make_unique<ImageResizerThread>(
-          max_image_size, resizer_queue_.get(), extractor_queue_.get()));
+          max_image_size, loader_queue_.get(), extractor_queue_.get()));
     }
 
     // Determine if GPU extraction should be used. SIFT GPU extraction is not
@@ -495,6 +562,11 @@ class FeatureExtractorController : public Thread {
     Timer run_timer;
     run_timer.Start();
 
+    // Start multiple asynchronous image loader threads
+    for (auto& loader : loaders_) {
+      loader->Start();
+    }
+
     for (auto& resizer : resizers_) {
       resizer->Start();
     }
@@ -511,54 +583,31 @@ class FeatureExtractorController : public Thread {
       }
     }
 
-    while (image_reader_.NextIndex() < image_reader_.NumImages()) {
-      if (IsStopped()) {
-        resizer_queue_->Stop();
-        extractor_queue_->Stop();
-        resizer_queue_->Clear();
-        extractor_queue_->Clear();
-        break;
-      }
-
-      ImageData image_data;
-      image_data.bitmap = std::make_unique<Bitmap>();
-      Bitmap mask;
-      image_data.status = image_reader_.Next(&image_data.rig,
-                                             &image_data.camera,
-                                             &image_data.image,
-                                             &image_data.pose_prior,
-                                             image_data.bitmap.get(),
-                                             &mask);
-      if (!mask.IsEmpty()) {
-        image_data.mask = std::make_unique<Bitmap>(std::move(mask));
-      }
-
-      if (image_data.status != ImageReader::Status::SUCCESS) {
-        // Release the memory, since it is not used afterwards.
-        *image_data.bitmap = Bitmap();
-        if (image_data.mask) {
-          *image_data.mask = Bitmap();
-        }
-      }
-
-      THROW_CHECK(resizer_queue_->Push(std::move(image_data)));
+    // Wait for all loader threads to finish reading all images
+    for (auto& loader : loaders_) {
+      loader->Wait();
     }
+    loader_queue_->Stop();
+    LOG(INFO) << StringPrintf("Image loading completed in %.3fs", run_timer.ElapsedSeconds());
 
     resizer_queue_->Wait();
     resizer_queue_->Stop();
     for (auto& resizer : resizers_) {
       resizer->Wait();
     }
+    LOG(INFO) << StringPrintf("Image reading & resizing completed in %.3fs", run_timer.ElapsedSeconds());
 
     extractor_queue_->Wait();
     extractor_queue_->Stop();
     for (auto& extractor : extractors_) {
       extractor->Wait();
     }
+    LOG(INFO) << StringPrintf("Feature extraction (SIFT) completed in %.3fs", run_timer.ElapsedSeconds());
 
     writer_queue_->Wait();
     writer_queue_->Stop();
     writer_->Wait();
+    LOG(INFO) << StringPrintf("Feature writing to database completed in %.3fs", run_timer.ElapsedSeconds());
 
     run_timer.PrintMinutes();
   }
@@ -568,11 +617,14 @@ class FeatureExtractorController : public Thread {
 
   std::shared_ptr<Database> database_;
   ImageReader image_reader_;
+  std::mutex reader_mutex_;  // Protects image_reader_ for multi-threaded loading
 
+  std::vector<std::unique_ptr<Thread>> loaders_;
   std::vector<std::unique_ptr<Thread>> resizers_;
   std::vector<std::unique_ptr<Thread>> extractors_;
   std::unique_ptr<Thread> writer_;
 
+  std::unique_ptr<JobQueue<ImageData>> loader_queue_;
   std::unique_ptr<JobQueue<ImageData>> resizer_queue_;
   std::unique_ptr<JobQueue<ImageData>> extractor_queue_;
   std::unique_ptr<JobQueue<ImageData>> writer_queue_;

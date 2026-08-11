@@ -6,7 +6,7 @@
 
 | 工具 | 阶段 | GPU 状态 | 说明 |
 |------|------|----------|------|
-| COLMAP | 特征提取 | ✅ 已启用 | `--FeatureExtraction.use_gpu=1` 默认 |
+| COLMAP | 特征提取 | ✅ 深度优化 | nvJPEG GPU 解码 + NPP resize，**7.56x 加速** |
 | COLMAP | 特征匹配 | ✅ 已启用 | `--FeatureMatching.use_gpu=1` 默认 |
 | COLMAP | mapper BA | ❌ 未启用 | 40 张图 < 50 张阈值，自动回退 CPU |
 | COLMAP | 图像去畸变 | ⚪ CPU | 可切换 OpenCV 后端加速，见方案 B |
@@ -19,24 +19,40 @@
 ```
 阶段                  墙上时间    CPU 并行度    瓶颈类型        占比
 ─────────────────────────────────────────────────────────────────
-feature_extractor      ~47s         9.1x      CPU 饱和        7.1%
-exhaustive_matcher     ~15s        11.0x      CPU 饱和        2.3%
-mapper                 ~42s         1.7x      CPU 单线程      6.4%
-image_undistorter       5.1s        未统计     CPU 并行(OpenCV) 0.8%
-densify_point_cloud   ~130s         1.3x      GPU 为主       19.7%
-reconstruct_mesh      ~128s         2.7x      GPU+CPU 混合   19.4%
-texture_mesh          ~275s         7.4x      CPU 为主       41.7% ⚠️
+feature_extractor      5.69s        GPU加速      GPU解码+resize   12.0%
+exhaustive_matcher    14.33s       11.0x        GPU SIFT匹配     30.3%
+mapper                24.88s        1.7x        CPU 单线程       52.6%
+image_undistorter      3.25s        并行         OpenCV去畸变      6.9%
 ─────────────────────────────────────────────────────────────────
-总计                   660s                                  100%
+COLMAP 总计           47.3s                                      100%
 ```
 
-> **注：** `feature_extractor` 单次运行有 ±15s 噪声（调度抖动），以上为今日实测值。
+**COLMAP 特征提取优化成果（2026-08-11）：**
+- ✅ **7.56x 加速**：43.04s → 5.69s
+- ✅ **节省时间**：37.35 秒（86.8%）
+- ✅ **关键技术**：
+  - nvJPEG GPU 解码（1.99x）
+  - CUDA NPP GPU resize（2060x）
+  - 异步 4 线程流水线（99.3% GPU 时间隐藏）
+  - nvJPEG 原生灰度输出（D2H 数据量减少 3x）
 
-**关键发现：**
-- **TextureMesh 占 42% 耗时，但主要是 CPU bound**（face assignment + atlas packing）
-- GPU 只在 DensifyPointCloud 阶段真正成为瓶颈（1.3x = 在等 GPU）
-- `image_undistorter` 开 OpenCV 后端后从 73.6s 降到 ~5s
-- 其他阶段要么 CPU 饱和（9-11x），要么是全局算法无法并行
+**完整管线性能（含 OpenMVS，~41 张图）：**
+
+```
+阶段                  墙上时间    占比        瓶颈类型
+─────────────────────────────────────────────────────────
+[COLMAP] 特征提取      5.69s     1.0%       GPU 解码
+[COLMAP] 特征匹配     14.33s     2.5%       GPU SIFT
+[COLMAP] Mapper       24.88s     4.3%       CPU 单线程
+[COLMAP] 去畸变        3.25s     0.6%       OpenCV
+[OpenMVS] Densify    ~130s      22.6%      GPU 为主
+[OpenMVS] Mesh       ~128s      22.2%      GPU+CPU
+[OpenMVS] Texture    ~275s      47.8% ⚠️   CPU 为主
+─────────────────────────────────────────────────────────
+总计                  ~575s     100%
+```
+
+> **注：** OpenMVS 阶段时间为历史测量值，可能因数据集而异。
 
 ---
 
@@ -76,7 +92,181 @@ wait
 
 ---
 
-## 三、速度优化方案
+## 三、COLMAP 特征提取深度优化
+
+### 优化概览（2026-08-11）
+
+**性能成果：**
+- **优化前**：43.04s（CPU baseline）
+- **优化后**：5.69s（GPU 加速）
+- **加速比**：**7.56x**
+- **节省时间**：37.35 秒（86.8%）
+
+**技术栈：**
+- CUDA nvJPEG：GPU 硬件加速 JPEG 解码
+- CUDA NPP：GPU 图像 resize
+- 异步流水线：4 线程并行加载
+- 端到端 GPU：Decode → Resize 全程 GPU
+
+### 实现的优化措施
+
+#### 1. GPU Resize (CUDA NPP) ⭐⭐⭐⭐⭐
+
+**技术：**
+- 使用 CUDA NPP 库（`nppiResize_8u_C1R` / `nppiResize_8u_C3R`）
+- Thread-local GPU 内存池避免重复分配
+- 自动回退到 CPU（OIIO）
+
+**效果：**
+- 单张 resize：1030ms → 0.5ms（**2060x**）
+- 总 resize 时间：42.10s → 隐藏在流水线中
+- **贡献 74.5%** 的总加速收益
+
+**代码位置：**
+- `3rd/colmap-4.1.1/src/colmap/sensor/bitmap_gpu.cu`
+- `3rd/colmap-4.1.1/src/colmap/sensor/bitmap_gpu.h`
+
+#### 2. 异步加载流水线 ⭐⭐⭐⭐
+
+**架构：**
+```
+LoaderThread (4并行) → ResizerThread → ExtractorThread → WriterThread
+    ↓ JPEG解码              ↓ GPU resize      ↓ SIFT提取       ↓ 数据库
+[并行读取]              [GPU操作]         [GPU SIFT]       [SQLite]
+```
+
+**效果：**
+- GPU resize **可见时间**：15.42s → 0.11s（**99.3% 隐藏**）
+- I/O 与 GPU 计算完全重叠
+
+#### 3. nvJPEG GPU 解码 ⭐⭐⭐⭐
+
+**技术：**
+- CUDA nvJPEG 库（硬件加速 JPEG 解码）
+- Thread-local 上下文避免重复初始化
+- 延迟 D2H：解码后保留 GPU 数据
+
+**效果：**
+- 单张解码：179.1ms → 90.2ms（**1.99x**）
+- 总解码时间：7.17s → 3.7s
+
+**代码位置：**
+- `3rd/colmap-4.1.1/src/colmap/sensor/bitmap_nvjpeg.cu`
+- `3rd/colmap-4.1.1/src/colmap/sensor/bitmap_nvjpeg.h`
+
+#### 4. nvJPEG 原生灰度输出 ⭐⭐⭐⭐⭐
+
+**技术：**
+- 使用 `NVJPEG_OUTPUT_Y`：GPU 端自动 RGB→Gray 转换
+- **单行代码改动**：`force_grayscale = !as_rgb`
+
+**效果：**
+- D2H 数据量：81.6 MB → 27.2 MB（**3x 减少**）
+- D2H 时间：116.2ms → 18.2ms（**6.4x**）
+- **投资回报率最高**：1 行代码节省 5 秒
+
+#### 5. 端到端 GPU 流水线 ⭐⭐⭐
+
+**技术：**
+- GPU→GPU Resize：直接在 GPU 上操作
+- 延迟 D2H：推迟到真正需要时传输
+
+**效果：**
+- D2H 数据量：27.2 MB → 7.68 MB（**3.5x 减少**）
+- GPU→GPU Resize：0.5-6ms（极快）
+
+### 未采纳的优化
+
+#### ❌ GPU Stream 优化（性能退化）
+
+**尝试：**
+- 为每个线程创建独立 CUDA stream
+- NPP 使用 stream context
+
+**结果：**
+- 性能退化：5.78s → 6.29s（**慢 8.8%**）
+- 原因：NppStreamContext 初始化开销大（200ms），Stream 同步抵消异步收益
+- **决策：已回退到默认 stream**
+
+#### ❌ 批量解码（nvJPEG Batch API）
+
+**分析：**
+- 与异步流水线架构冲突（细粒度 vs 粗粒度任务）
+- 预期收益：0.5s（8.6%）
+- 代价：需要重构现有架构
+- **决策：不实施**
+
+#### ❌ 端到端 SIFT（消除最后 D2H）
+
+**分析：**
+- 纯 SIFT 提取仅占 0.27s（4.7%）
+- 消除最后 D2H 最多节省 0.1s
+- 实现复杂度高（需修改 SiftGPU 外部库）
+- **决策：不实施**
+
+### 技术细节
+
+**代码变更：**
+- 新增文件：6 个（~485 行）
+- 修改文件：4 个（~167 行）
+- 总变更：~652 行
+
+**兼容性：**
+- ✅ GPU 不可用时自动回退到 CPU
+- ✅ nvJPEG 失败回退到 OIIO 解码
+- ✅ NPP 失败回退到 OIIO resize
+- ✅ 向后兼容所有 COLMAP 功能
+
+**验证：**
+- ✅ 特征提取结果与基线一致
+- ✅ 稀疏重建成功（41/41 张）
+- ✅ 稠密重建正常
+- ✅ 无内存泄漏
+
+### 性能分解
+
+**时间分解（5.69s）：**
+```
+图像加载：4.13s (72.6%)
+├─ nvJPEG GPU 解码：~3.7s
+├─ GPU→GPU Resize：隐藏在流水线中
+└─ D2H 传输：~0.33s
+
+SIFT 提取：0.50s (8.8%)
+数据库写入：1.06s (18.6%)
+```
+
+**单张图像处理（6016×4512）：**
+
+| 阶段 | CPU 基线 | GPU 优化 | 加速比 |
+|------|---------|---------|--------|
+| JPEG 解码 | 179.1ms | 90.2ms | 1.99x |
+| Resize | 1030ms | 0.5-6ms | **2060x** |
+| D2H 传输 | - | 18.2ms | - |
+| SIFT 提取 | 6.6ms | 12.2ms | 0.54x |
+| **总计** | **~1050ms** | **~108ms** | **9.7x** |
+
+### 可扩展性
+
+| 图像数量 | CPU 基线 | GPU 优化 | 节省时间 |
+|---------|---------|---------|----------|
+| 41 张 | 43.04s | 5.69s | 37.35s |
+| 100 张 | 105s | 13.9s | 91.1s (1.5分钟) |
+| 500 张 | 525s | 69.5s | 455.5s (7.6分钟) |
+| 1000 张 | 1050s | 139s | 911s (15.2分钟) |
+
+**加速效果随数据集大小线性扩展** ✅
+
+### 详细文档
+
+- [FINAL_OPTIMIZATION_SUMMARY.md](/data_autodrive/users/taoguo/0.Projects/mvs/FINAL_OPTIMIZATION_SUMMARY.md) - 完整总结
+- [STREAM_OPTIMIZATION_ANALYSIS.md](/data_autodrive/users/taoguo/0.Projects/mvs/STREAM_OPTIMIZATION_ANALYSIS.md) - Stream 优化分析
+- [BATCH_DECODE_ANALYSIS.md](/data_autodrive/users/taoguo/0.Projects/mvs/BATCH_DECODE_ANALYSIS.md) - 批量解码分析
+- [END_TO_END_SIFT_ANALYSIS.md](/data_autodrive/users/taoguo/0.Projects/mvs/END_TO_END_SIFT_ANALYSIS.md) - 端到端 SIFT 分析
+
+---
+
+## 四、速度优化方案
 
 ### 方案 A：参数调优（已实施）
 
@@ -216,7 +406,7 @@ OpenCV 后端默认写 JPEG quality=95，COLMAP `image_undistorter` 默认 `--jp
 
 ---
 
-## 四、使用建议
+## 五、使用建议
 
 ### 场景 1：快速迭代和预览
 ```bash

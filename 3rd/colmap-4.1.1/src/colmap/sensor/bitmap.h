@@ -72,6 +72,8 @@ class Bitmap {
   // Construct bitmap with given dimensions.
   Bitmap(int width, int height, bool as_rgb, bool linear_colorspace = false);
 
+  ~Bitmap();
+
   Bitmap(const Bitmap& other);
   Bitmap(Bitmap&& other) noexcept;
 
@@ -102,6 +104,11 @@ class Bitmap {
   // Access raw image data array.
   inline std::vector<uint8_t>& RowMajorData();
   inline const std::vector<uint8_t>& RowMajorData() const;
+
+  // Ensure data is available on CPU. When the image was decoded on the GPU, the
+  // device-to-host copy is deferred until this is called. Without CUDA support
+  // the data always lives on the host and this is a no-op.
+  void EnsureCpuData();
 
   // Manipulate individual pixels. For grayscale images, only the red element
   // of the RGB color is used.
@@ -192,6 +199,18 @@ class Bitmap {
   bool linear_colorspace_;
   std::vector<uint8_t> data_;
   std::unique_ptr<MetaData> meta_data_;
+
+#if defined(COLMAP_CUDA_ENABLED)
+  // Decoded image data kept on the device so that decode and resize can be
+  // chained without a round trip through host memory. Only set when the nvJPEG
+  // decode path succeeded; `data_` is then populated lazily by EnsureCpuData().
+  uint8_t* gpu_data_ = nullptr;
+  bool owns_gpu_data_ = false;
+  // Whether `data_` is sized but not yet filled from `gpu_data_`.
+  bool gpu_data_pending_ = false;
+
+  void FreeGpuData();
+#endif
 };
 
 std::ostream& operator<<(std::ostream& stream, const Bitmap& bitmap);

@@ -30,10 +30,29 @@
 
 set(FOLDER_NAME "sensor")
 
+# GPU-accelerated image decoding/resizing is optional: without CUDA the bitmap
+# implementation falls back to the OpenImageIO CPU paths (see bitmap.cc).
+set(COLMAP_SENSOR_GPU_SRCS "")
+set(COLMAP_SENSOR_GPU_LIBS "")
+if(CUDA_ENABLED)
+    set(COLMAP_SENSOR_GPU_SRCS
+        bitmap_gpu.h bitmap_gpu.cu
+        bitmap_nvjpeg.h bitmap_nvjpeg.cu
+        bitmap_pinned.h bitmap_pinned.cu
+    )
+    set(COLMAP_SENSOR_GPU_LIBS
+        CUDA::cudart
+        CUDA::nppc
+        CUDA::nppig
+        CUDA::nvjpeg
+    )
+endif()
+
 COLMAP_ADD_LIBRARY(
     NAME colmap_sensor
     SRCS
         bitmap.h bitmap.cc
+        ${COLMAP_SENSOR_GPU_SRCS}
         database.h database.cc
         models.h models.cc
         rig.h rig.cc
@@ -43,6 +62,7 @@ COLMAP_ADD_LIBRARY(
         colmap_util
         Ceres::ceres
         Eigen3::Eigen
+        ${COLMAP_SENSOR_GPU_LIBS}
     PRIVATE_LINK_LIBS
         OpenImageIO::OpenImageIO
 )

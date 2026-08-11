@@ -430,6 +430,9 @@ void FeatureMatcherController::Match(
     return;
   }
 
+  Timer match_timer;
+  match_timer.Start();
+
   //////////////////////////////////////////////////////////////////////////////
   // Match the image pairs
   //////////////////////////////////////////////////////////////////////////////
@@ -490,6 +493,7 @@ void FeatureMatcherController::Match(
       THROW_CHECK(matcher_queue_.Push(std::move(data)));
     }
   }
+  LOG(INFO) << StringPrintf("  Enqueued %zu pairs in %.3fs", num_outputs, match_timer.ElapsedSeconds());
 
   //////////////////////////////////////////////////////////////////////////////
   // Write results to database
@@ -514,6 +518,7 @@ void FeatureMatcherController::Match(
     cache_->WriteTwoViewGeometry(
         output.image_id1, output.image_id2, output.two_view_geometry);
   }
+  LOG(INFO) << StringPrintf("  Matching pipeline + database write completed in %.3fs", match_timer.ElapsedSeconds());
 
   THROW_CHECK_EQ(output_queue_.Size(), 0);
 }

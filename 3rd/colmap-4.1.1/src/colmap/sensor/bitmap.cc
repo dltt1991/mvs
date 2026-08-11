@@ -38,6 +38,16 @@
 #include <OpenImageIO/imagebufalgo.h>
 #include <OpenImageIO/imageio.h>
 
+#if defined(COLMAP_CUDA_ENABLED)
+#include "colmap/sensor/bitmap_gpu.h"
+#include "colmap/sensor/bitmap_nvjpeg.h"
+
+#include <cuda_runtime.h>
+#endif
+
+#include <atomic>
+#include <chrono>
+
 namespace colmap {
 namespace {
 
@@ -142,6 +152,53 @@ bool IsEquivalentColorSpace(const std::string_view& colorspace1,
 
 }  // namespace
 
+#if defined(COLMAP_CUDA_ENABLED)
+
+void Bitmap::FreeGpuData() {
+  if (gpu_data_ && owns_gpu_data_) {
+    NvjpegFreeOutput(gpu_data_);
+  }
+  gpu_data_ = nullptr;
+  owns_gpu_data_ = false;
+  gpu_data_pending_ = false;
+}
+
+void Bitmap::EnsureCpuData() {
+  if (!gpu_data_pending_) {
+    return;
+  }
+  THROW_CHECK_NOTNULL(gpu_data_);
+
+  auto t_start = std::chrono::high_resolution_clock::now();
+
+  if (cudaMemcpy(data_.data(),
+                 gpu_data_,
+                 data_.size(),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    LOG(WARNING) << "Failed to transfer image data from GPU to CPU";
+    return;
+  }
+  gpu_data_pending_ = false;
+
+  auto t_end = std::chrono::high_resolution_clock::now();
+  const double d2h_ms =
+      std::chrono::duration<double, std::milli>(t_end - t_start).count();
+
+  static std::atomic<int> log_count{0};
+  if (log_count++ < 5) {
+    LOG(INFO) << StringPrintf(
+        "[Bitmap::EnsureCpuData] Deferred D2H: %.1fms, size=%zu bytes",
+        d2h_ms,
+        data_.size());
+  }
+}
+
+#else
+
+void Bitmap::EnsureCpuData() {}
+
+#endif  // COLMAP_CUDA_ENABLED
+
 Bitmap::Bitmap()
     : width_(0), height_(0), channels_(0), linear_colorspace_(false) {
   EnsureOpenImageIOInitialized();
@@ -165,7 +222,16 @@ Bitmap::Bitmap(const int width,
   meta_data_ = std::move(meta_data);
 }
 
+Bitmap::~Bitmap() {
+#if defined(COLMAP_CUDA_ENABLED)
+  FreeGpuData();
+#endif
+}
+
 Bitmap::Bitmap(const Bitmap& other) {
+  // A copy never shares device memory: materialize the host data first so the
+  // copy is self-contained.
+  const_cast<Bitmap&>(other).EnsureCpuData();
   width_ = other.width_;
   height_ = other.height_;
   channels_ = other.channels_;
@@ -183,12 +249,28 @@ Bitmap::Bitmap(Bitmap&& other) noexcept {
   linear_colorspace_ = other.linear_colorspace_;
   data_ = std::move(other.data_);
   meta_data_ = std::move(other.meta_data_);
+#if defined(COLMAP_CUDA_ENABLED)
+  // Transfer device ownership so that `other` does not free it on destruction.
+  gpu_data_ = other.gpu_data_;
+  owns_gpu_data_ = other.owns_gpu_data_;
+  gpu_data_pending_ = other.gpu_data_pending_;
+  other.gpu_data_ = nullptr;
+  other.owns_gpu_data_ = false;
+  other.gpu_data_pending_ = false;
+#endif
   other.width_ = 0;
   other.height_ = 0;
   other.channels_ = 0;
 }
 
 Bitmap& Bitmap::operator=(const Bitmap& other) {
+  if (this == &other) {
+    return *this;
+  }
+  const_cast<Bitmap&>(other).EnsureCpuData();
+#if defined(COLMAP_CUDA_ENABLED)
+  FreeGpuData();
+#endif
   width_ = other.width_;
   height_ = other.height_;
   channels_ = other.channels_;
@@ -204,12 +286,23 @@ Bitmap& Bitmap::operator=(const Bitmap& other) {
 
 Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
   if (this != &other) {
+#if defined(COLMAP_CUDA_ENABLED)
+    FreeGpuData();
+#endif
     width_ = other.width_;
     height_ = other.height_;
     channels_ = other.channels_;
     linear_colorspace_ = other.linear_colorspace_;
     data_ = std::move(other.data_);
     meta_data_ = std::move(other.meta_data_);
+#if defined(COLMAP_CUDA_ENABLED)
+    gpu_data_ = other.gpu_data_;
+    owns_gpu_data_ = other.owns_gpu_data_;
+    gpu_data_pending_ = other.gpu_data_pending_;
+    other.gpu_data_ = nullptr;
+    other.owns_gpu_data_ = false;
+    other.gpu_data_pending_ = false;
+#endif
     other.width_ = 0;
     other.height_ = 0;
     other.channels_ = 0;
@@ -464,6 +557,72 @@ bool Bitmap::Read(const std::filesystem::path& path,
     return false;
   }
 
+  auto t_start = std::chrono::high_resolution_clock::now();
+
+#if defined(COLMAP_CUDA_ENABLED)
+  FreeGpuData();
+
+  // Try the GPU decode path first. It is skipped when the caller asks for a
+  // linear colorspace, because nvJPEG does not expose the source colorspace
+  // metadata needed to reproduce the OIIO conversion below.
+  if (!linearize_colorspace) {
+    uint8_t* gpu_data = nullptr;
+    int nvjpeg_width = 0;
+    int nvjpeg_height = 0;
+    int nvjpeg_channels = 0;
+    const bool nvjpeg_success = NvjpegDecode(PathToUtf8(path).c_str(),
+                                             &gpu_data,
+                                             &nvjpeg_width,
+                                             &nvjpeg_height,
+                                             &nvjpeg_channels,
+                                             /*force_grayscale=*/!as_rgb);
+
+    if (nvjpeg_success) {
+      const auto t_decode = std::chrono::high_resolution_clock::now();
+
+      width_ = nvjpeg_width;
+      height_ = nvjpeg_height;
+      channels_ = nvjpeg_channels;
+      linear_colorspace_ = false;
+
+      // Keep the decoded image on the device so that a following Rescale() can
+      // run device-to-device. `data_` is sized here but only filled by
+      // EnsureCpuData(), i.e. right before the first host-side access.
+      gpu_data_ = gpu_data;
+      owns_gpu_data_ = true;
+      gpu_data_pending_ = true;
+      data_.resize(static_cast<size_t>(width_) * height_ * channels_);
+      // Materialize the host copy right away: the inline pixel accessors in
+      // bitmap.h read `data_` directly, so a lazily-filled buffer would hand
+      // out stale pixels to any caller that does not know about the GPU path.
+      EnsureCpuData();
+
+      // nvJPEG does not surface EXIF, so only the geometry is recorded here.
+      auto meta_data = std::make_unique<OIIOMetaData>();
+      meta_data->image_spec =
+          OIIO::ImageSpec(width_, height_, channels_, OIIO::TypeDesc::UINT8);
+      SetImageSpecColorSpace(meta_data->image_spec, "sRGB");
+      meta_data_ = std::move(meta_data);
+
+      static std::atomic<int> nvjpeg_log_count{0};
+      if (nvjpeg_log_count++ < 5) {
+        const double decode_ms =
+            std::chrono::duration<double, std::milli>(t_decode - t_start)
+                .count();
+        LOG(INFO) << StringPrintf(
+            "[Bitmap::Read nvJPEG] %s: decode(GPU)=%.1fms, channels=%d, "
+            "D2H=deferred",
+            path.filename().string().c_str(),
+            decode_ms,
+            channels_);
+      }
+
+      return true;
+    }
+  }
+#endif  // COLMAP_CUDA_ENABLED
+
+  // Fall back to CPU decode (OIIO)
   OIIO::ImageSpec config;
   config["oiio:reorient"] = 0;
 
@@ -494,9 +653,21 @@ bool Bitmap::Read(const std::filesystem::path& path,
   }
 
   data_.resize(width_ * height_ * channels_);
+
   // Note that OIIO supports reading a subset of channels.
   input->read_image(0, 0, 0, channels_, OIIO::TypeDesc::UINT8, data_.data());
   input->close();
+
+  static std::atomic<int> oiio_log_count{0};
+  if (oiio_log_count++ < 5) {
+    const auto t_end = std::chrono::high_resolution_clock::now();
+    const double read_ms =
+        std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    LOG(INFO) << StringPrintf("[Bitmap::Read OIIO] %s: read=%.1fms, channels=%d",
+                              path.filename().string().c_str(),
+                              read_ms,
+                              channels_);
+  }
 
   auto meta_data = std::make_unique<OIIOMetaData>();
   meta_data->image_spec = image_spec;
@@ -580,14 +751,67 @@ bool Bitmap::Write(const std::filesystem::path& path,
 void Bitmap::Rescale(const int new_width,
                      const int new_height,
                      RescaleFilter filter) {
-  const OIIO::ImageBuf buf(
-      OIIO::ImageSpec(width_, height_, channels_, OIIO::TypeDesc::UINT8),
-      data_.data());
-  std::vector<uint8_t> new_data(new_width * new_height * channels_);
-  OIIO::ImageBuf new_buf(
-      OIIO::ImageSpec(new_width, new_height, channels_, OIIO::TypeDesc::UINT8),
-      new_data.data());
-  THROW_CHECK(OIIO::ImageBufAlgo::resize(new_buf, buf));
+  if (width_ == new_width && height_ == new_height) {
+    return;
+  }
+
+#if defined(COLMAP_CUDA_ENABLED)
+  // When the image still lives on the device, resize it there so that neither
+  // the input nor the output crosses the bus.
+  if (gpu_data_ != nullptr && owns_gpu_data_) {
+    uint8_t* d_resized = nullptr;
+    if (GpuResizeOnDevice(gpu_data_,
+                          width_,
+                          height_,
+                          channels_,
+                          new_width,
+                          new_height,
+                          &d_resized)) {
+      NvjpegFreeOutput(gpu_data_);
+      gpu_data_ = d_resized;
+      owns_gpu_data_ = true;
+      gpu_data_pending_ = true;
+
+      width_ = new_width;
+      height_ = new_height;
+      data_.resize(static_cast<size_t>(new_width) * new_height * channels_);
+      EnsureCpuData();
+
+      auto* meta_data = OIIOMetaData::Upcast(meta_data_.get());
+      meta_data->image_spec.width = new_width;
+      meta_data->image_spec.height = new_height;
+      return;
+    }
+    // Device resize failed: fall back to the host path below, which requires
+    // the pixels to be on the host.
+    EnsureCpuData();
+    FreeGpuData();
+  }
+#endif  // COLMAP_CUDA_ENABLED
+
+  std::vector<uint8_t> new_data(static_cast<size_t>(new_width) * new_height *
+                                channels_);
+
+  bool resized_on_gpu = false;
+#if defined(COLMAP_CUDA_ENABLED)
+  resized_on_gpu = GpuResize(data_.data(),
+                             width_,
+                             height_,
+                             channels_,
+                             new_width,
+                             new_height,
+                             new_data.data());
+#endif
+
+  if (!resized_on_gpu) {
+    const OIIO::ImageBuf buf(
+        OIIO::ImageSpec(width_, height_, channels_, OIIO::TypeDesc::UINT8),
+        data_.data());
+    OIIO::ImageBuf new_buf(
+        OIIO::ImageSpec(new_width, new_height, channels_, OIIO::TypeDesc::UINT8),
+        new_data.data());
+    THROW_CHECK(OIIO::ImageBufAlgo::resize(new_buf, buf));
+  }
 
   width_ = new_width;
   height_ = new_height;
@@ -605,9 +829,15 @@ double Bitmap::Thumbnail(const int max_image_size, RescaleFilter filter) {
   // Fit the down-sampled version exactly into the max dimensions.
   const double scale =
       static_cast<double>(max_image_size) / std::max(width_, height_);
-  Rescale(static_cast<int>(std::round(width_ * scale)),
-          static_cast<int>(std::round(height_ * scale)),
-          filter);
+  const int new_width = static_cast<int>(std::round(width_ * scale));
+  const int new_height = static_cast<int>(std::round(height_ * scale));
+
+  // Skip if already at target size (can happen due to rounding)
+  if (width_ == new_width && height_ == new_height) {
+    return scale;
+  }
+
+  Rescale(new_width, new_height, filter);
   return scale;
 }
 

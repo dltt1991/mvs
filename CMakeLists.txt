@@ -12,6 +12,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Python3 COMPONENTS Interpreter)
 
+# CUDA is optional: when available, COLMAP uses GPU-accelerated JPEG decoding
+# and image resizing in the feature extraction pipeline; without it, the CPU
+# fallback paths (OIIO) are used instead.
+option(CUDA_ENABLED "Enable CUDA support for GPU-accelerated image processing" ON)
+if(CUDA_ENABLED)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+endif()
+
 # OpenCvUndistorter 依赖：COLMAP 库（读 sparse model + 去畸变几何）+ OpenCV（重采样）
 find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc calib3d)
 find_package(Eigen3 REQUIRED)
@@ -87,6 +96,17 @@ target_link_libraries(mvs_core
     OpenMP::OpenMP_CXX
     pthread curl OpenSSL::Crypto glog::glog gflags OpenImageIO::OpenImageIO OpenImageIO::OpenImageIO_Util
 )
+
+# CUDA libraries are needed when COLMAP's GPU-accelerated image decode/resize
+# paths are enabled. See 3rd/colmap-4.1.1/src/colmap/sensor/CMakeLists.txt.
+if(CUDA_ENABLED)
+  target_link_libraries(mvs_core PUBLIC
+    CUDA::cudart
+    CUDA::nppc
+    CUDA::nppig
+    CUDA::nvjpeg
+  )
+endif()
 
 add_executable(mvs_reconstruct
   src/cpp/main.cpp

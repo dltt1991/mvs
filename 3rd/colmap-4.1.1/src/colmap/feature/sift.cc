@@ -678,6 +678,9 @@ class SiftGPUFeatureExtractor : public FeatureExtractor {
     THROW_CHECK_NOTNULL(keypoints);
     THROW_CHECK_NOTNULL(descriptors);
 
+    // Ensure data is available on CPU (triggers deferred D2H if needed)
+    const_cast<Bitmap&>(bitmap).EnsureCpuData();
+
     // Note the max dimension of SiftGPU is the maximum dimension of the
     // first octave in the pyramid (which is the 'first_octave').
     const int compensation_factor =
